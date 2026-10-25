@@ -466,14 +466,26 @@ def install():
     # enabled_mods.json 合并
     en = os.path.join(MODS, "enabled_mods.json")
     try:
-        ids = []
+        # ★ 0.30 起 enabled_mods.json 是对象格式 {schemaVersion, enabledIds, preferredOrder}；
+        #   旧代码按"纯数组"处理 ⇒ 必然 AttributeError（'dict' object has no attribute 'append'），
+        #   合并静默失败。这里两种格式都兼容，回写保持对象格式。
+        doc = {"schemaVersion": 2, "enabledIds": [], "preferredOrder": []}
         if os.path.isfile(en):
             with open(en, encoding="utf-8") as f:
-                ids = json.load(f)
+                raw = json.load(f)
+            if isinstance(raw, list):
+                doc["enabledIds"] = raw
+            elif isinstance(raw, dict):
+                doc = raw
+                if not isinstance(doc.get("enabledIds"), list):
+                    doc["enabledIds"] = []
+                doc.setdefault("schemaVersion", 2)
+                doc.setdefault("preferredOrder", [])
+        ids = doc["enabledIds"]
         if MOD_ID not in ids:
             ids.append(MOD_ID)
             with open(en, "w", encoding="utf-8") as f:
-                json.dump(ids, f, ensure_ascii=False, indent=2)
+                json.dump(doc, f, ensure_ascii=False, indent=2)
             log("[install] enabled_mods.json += " + MOD_ID)
         else:
             log("[install] enabled_mods.json 已含 " + MOD_ID)
