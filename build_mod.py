@@ -158,6 +158,13 @@ Components = [ExtResource("1")]
 
 
 def scene_tscn():
+    # v1.8.0（0.35 / Godot 4.8 适配）：不再声明 CompanionOnly 伴随脚本。
+    #   0.35 宿主 XWModCharacterCompanionRuntime.CopyStoredProperties 对无源码生成器的 Mod 子类
+    #   拷不到基类 TowerDefenseCharacter 上的 config/sprite/ComponentSet/MainStateMachineDefinition/
+    #   HitBoxDefinition 等导出属性 ⇒ 运行时角色 config=null（_Ready 判定无效并关闭角色，
+    #   种植 RegisterPlacementCell→GetCharacterWhoHasGridType 读 character.config 抛 NRE）。
+    #   去掉这两条元数据后，ModLoader 的 allowNativeCharacter 分支/回退路径直接实例化原版
+    #   TowerDefensePlantImitater.tscn（宿主程序集类型，Godot 原生反序列化），属性全部正常。
     return f"""[gd_scene format=3]
 
 [ext_resource type="PackedScene" path="{BASE_IMITATER_SCENE}" id="1"]
@@ -172,8 +179,6 @@ metadata/mod_resource_kind = "Character"
 metadata/mod_display_name = "{PN}"
 metadata/mod_character_category = "Plant"
 metadata/mod_character_config_path = "../Config/{CFG_FILE}"
-metadata/mod_character_script_path = "./{SCENE_FILE}"
-metadata/mod_character_script_binding = "CompanionOnly"
 metadata/mod_character_sprite_scene = "../Sprite/{SPRITE_FILE}"
 """
 
@@ -296,7 +301,7 @@ def manifest():
         "schemaVersion": 2,
         "id": MOD_ID,
         "name": MOD_NAME,
-        "version": "1.7.1",
+        "version": "1.8.0",
         "author": "本地",
         "description": (
             f"新增植物「{PN}」（彩卡）：PvZ 1 代原版模仿者行为 —— 选中该卡后自动复制你"
@@ -315,7 +320,7 @@ def manifest():
         "scripts": [],
         "runtimeAssembly": "Runtime/ModAssembly.dll",
         "runtimeEntryType": "ImitaterClassicEntry",
-        "runtimeApiVersion": 1,
+        "runtimeApiVersion": 3,
         "runtimeAssemblyPolicy": "optional",
         "blueprints": [],
         "translations": [],

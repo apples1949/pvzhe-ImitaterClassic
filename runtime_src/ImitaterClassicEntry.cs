@@ -161,6 +161,13 @@ public sealed class ImitaterClassicEntry : IXWModRuntimeEntry
 	private bool _started;
 	private bool _bankTried;
 	private bool _bankOk;
+	/// <summary>v1.8.0：自定义彩卡池的完整植物键列表（用于没锁定目标时恢复满池）。</summary>
+	private static Godot.Collections.Array _colourPool;
+	/// <summary>v1.8.0：当前彩卡池被收窄到的目标 key（null = 满池）。</summary>
+	private static string _colourNarrowedKey;
+	/// <summary>v1.8.0：0.35 卡面/价格诊断日志去重。</summary>
+	private string _lastCostDiag;
+	private int _costDiagCount;
 
 	/// <summary>"上一次选择的非模仿者植物"（口径见类头注释）。</summary>
 	private TowerDefensePacketConfig _lastPlant;
@@ -321,6 +328,12 @@ public void Initialize(XWModRuntimeContext context)
 				_bankTried = true;
 				_bankOk = EnsureColourBank();
 			}
+			else if (!_bankOk)
+			{
+				// v1.8.0：0.35 资源管线可能比首帧更晚就绪；失败不再永久放弃，持续重试直到建成。
+				_bankOk = EnsureColourBank();
+			}
+			try { EnsurePacketArrays(TowerDefenseManager.GetPacketConfigReadOnly(MyKey)); } catch { }
 			ResetOnLevelChange();
 			EnsureCardPlacement();
 			EnsureEditorBank();
@@ -640,6 +653,12 @@ public void Initialize(XWModRuntimeContext context)
 				string desired = (want == null) ? MyKey : want.saveKey;
 				ulong id = card.GetInstanceId();
 				bool needReskin = !_slotShown.TryGetValue(id, out string shown) || shown != desired;
+				// v1.8.0：0.35 可能重新初始化包的 override / 预览字段（运行时覆盖状态自愈）。
+				//   即使卡面对象未换，只要 override 丢失或与目标不一致，就重新套用一次。
+				if (!OverrideMatches(SafeConfig(card), want))
+				{
+					needReskin = true;
+				}
 				if (!needReskin && _slotSprite.TryGetValue(id, out ulong prevSpr))
 				{
 					// 卡面若被游戏自己重建过（精灵对象换了）⇒ 也要重刷一次
@@ -651,10 +670,19 @@ public void Initialize(XWModRuntimeContext context)
 				}
 				if (needReskin)
 				{
-					ReskinCard(card, want);
-					_slotShown[id] = desired;
-					_slotSprite[id] = SpriteIdOf(card);
-					Log("卡槽模仿者卡面 → " + (want == null ? "模仿者本体" : want.saveKey));
+					bool ok = ReskinCard(card, want);
+					if (ok)
+					{
+						_slotShown[id] = desired;
+						_slotSprite[id] = SpriteIdOf(card);
+						Log("卡槽模仿者卡面 → " + (want == null ? "模仿者本体" : want.saveKey));
+					}
+					else
+					{
+						// v1.8.0：没成功则不记入 _slotShown，下一帧继续重试（日志由 ReskinCard 限流）。
+						_slotShown.Remove(id);
+						_slotSprite.Remove(id);
+					}
 				}
 				// ★ v1.4.4：价格每帧跟随（涨价植物 / 关卡改价都能同步）
 				SyncMimicCost(card, want);
@@ -793,53 +821,76 @@ public void Initialize(XWModRuntimeContext context)
 	/// ⚠️ 试过"单独实例化 `Imitater.tscn` 播动画"这条路（v1.3.5）：**不渲染** ——
 	///    `AdobeAnimateSprite` 必须由游戏的渲染管线接管，野路子实例化画不出来。
 	/// </summary>
-	private void ReskinCard(TowerDefenseInGamePacketShow card, TowerDefensePacketConfig want)
+	private bool ReskinCard(TowerDefenseInGamePacketShow card, TowerDefensePacketConfig want)
 	{
 		try
 		{
 			ResourceManager rm = ResourceManager.Instance;
 			if (rm == null || !GodotObject.IsInstanceValid(rm))
 			{
-				return;
+				return false;
 			}
 			var dict = rm.CHARCTAER_SPRITE;
 			if (dict == null)
 			{
-				return;
+				return false;
 			}
 
 			// 目标精灵：被模仿植物的卡面（按 saveKey 优先，回落角色名）
 			Resource targetScene = null;
-			if (want != null)
+			// v1.8.0：直接走 0.35 宿主自己的 GetPacketSpriteScene（saveKey → characterConfig.name，
+			// 并尊重 UseBuiltInSprite）；手工查 CHARCTAER_SPRITE 仅作兜底，避免 0.35 注册表键名差异。
+			try
 			{
-				if (!string.IsNullOrEmpty(want.saveKey) && dict.ContainsKey(want.saveKey))
+				TowerDefensePacketConfig spriteCfg = want;
+				if (spriteCfg == null)
 				{
-					targetScene = dict[want.saveKey];
+					spriteCfg = TowerDefenseManager.GetPacketConfigReadOnly(MyKey);
 				}
-				else if (want.characterConfig != null)
+				if (spriteCfg != null && GodotObject.IsInstanceValid(spriteCfg))
 				{
-					targetScene = rm.GetCharacterSprite(want.characterConfig.name);
+					targetScene = TowerDefenseManager.GetPacketSpriteScene(spriteCfg, false);
 				}
 			}
-			else
+			catch { }
+			if (targetScene == null || !GodotObject.IsInstanceValid(targetScene))
 			{
-				// want == null ⇒ 换回模仿者自己的精灵
-				if (dict.ContainsKey(MyKey))
+				if (want != null)
 				{
-					targetScene = dict[MyKey];
+					if (!string.IsNullOrEmpty(want.saveKey) && dict.ContainsKey(want.saveKey))
+					{
+						targetScene = dict[want.saveKey];
+					}
+					else if (want.characterConfig != null)
+					{
+						try { targetScene = rm.GetCharacterSprite(want.characterConfig.name); } catch { }
+					}
 				}
 				else
 				{
-					TowerDefensePacketConfig self = TowerDefenseManager.GetPacketConfig(MyKey);
-					if (self != null && GodotObject.IsInstanceValid(self) && self.characterConfig != null)
+					// want == null ⇒ 换回模仿者自己的精灵
+					if (dict.ContainsKey(MyKey))
 					{
-						targetScene = rm.GetCharacterSprite(self.characterConfig.name);
+						targetScene = dict[MyKey];
+					}
+					else
+					{
+						TowerDefensePacketConfig self = TowerDefenseManager.GetPacketConfigReadOnly(MyKey);
+						if (self != null && GodotObject.IsInstanceValid(self) && self.characterConfig != null)
+						{
+							try { targetScene = rm.GetCharacterSprite(self.characterConfig.name); } catch { }
+						}
 					}
 				}
 			}
 			if (targetScene == null || !GodotObject.IsInstanceValid(targetScene))
 			{
-				return;              // 拿不到就不动，保持原样
+				if (_costDiagCount < 40)
+				{
+					_costDiagCount++;
+					Log("换卡面跳过：取不到目标精灵（want=" + (want != null ? want.saveKey : "<self>") + "）。");
+				}
+				return false;        // 拿不到就不动，保持原样
 			}
 
 			// ── 先把"卡面参数"准备好（必须在**字典替换的窗口内**重建精灵）──
@@ -850,6 +901,10 @@ public void Initialize(XWModRuntimeContext context)
 			//   → 读 `CHARCTAER_SPRITE[config.saveKey]`（saveKey 恒为 MyKey）
 			//   ⇒ **只能在字典被换掉的窗口内调用**。
 			TowerDefensePacketConfig cfg = SafeConfig(card);
+			if (cfg != null)
+			{
+				EnsurePacketArrays(cfg);
+			}
 			TowerDefensePacketConfig refCfg = (want != null)
 				? want
 				: TowerDefenseManager.GetPacketConfig(MyKey);
@@ -902,10 +957,24 @@ public void Initialize(XWModRuntimeContext context)
 				if (cfg != null)
 				{
 					try { card.Init(cfg); }        // 重算费用/背景 + 内部 CreateSprite
-					catch { }
+					catch (Exception iex)
+					{
+						if (_diag < 43)
+						{
+							_diag = 43;
+							Log("换卡面时 card.Init 异常（本条只报一次）：" + iex.Message);
+						}
+					}
 				}
 				try { card.CreateSprite(); }        // 保险再重建一次（幂等）
-				catch { }
+				catch (Exception sex)
+				{
+					if (_diag < 44)
+					{
+						_diag = 44;
+						Log("换卡面时 card.CreateSprite 异常（本条只报一次）：" + sex.Message);
+					}
+				}
 			}
 			finally
 			{
@@ -921,6 +990,11 @@ public void Initialize(XWModRuntimeContext context)
 
 			// ★ v1.4.4：**皮肤（装扮）也要跟随被模仿植物**
 			ApplyTargetSkin(card, want);
+			if (!OverrideMatches(cfg, want) || SpriteIdOf(card) == 0UL)
+			{
+				return false;
+			}
+			return true;
 		}
 		catch (Exception ex)
 		{
@@ -929,6 +1003,7 @@ public void Initialize(XWModRuntimeContext context)
 				_diag = 42;
 				Log("换卡面异常（本条只报一次）：" + ex.Message);
 			}
+			return false;
 		}
 	}
 
@@ -1244,7 +1319,9 @@ public void Initialize(XWModRuntimeContext context)
 			{
 				return;
 			}
-			long v = (long)want.GetCost();
+			int baseCost = want.GetCost();
+			long v = baseCost;
+			int growthCount = 0;
 			// ── ★ v1.7.1：**先算出目标植物"当前的真实价格"（含它自己的涨价/变价），最后再乘用户倍数** ──
 			//   源码依据 `TowerDefenseInGamePacketShow.RefreshDynamicItemCost()`：
 			//       baseItemCost = config.GetCost();
@@ -1259,7 +1336,12 @@ public void Initialize(XWModRuntimeContext context)
 			//      而正确值应是 (400 + 100×n) × 2 = 1200。
 			if (!TowerDefenseManager.MapIgnoresDynamicPacketCostGrowth(want._GetType()))
 			{
-				int n = mgr.GetCharacterNum(want.saveKey);
+				// v1.8.0：对齐 0.35 RefreshDynamicItemCost —— 它改用 GetCharacterNumForCostGrowth
+				//   （只统计 CountsTowardPacketCostGrowth 的场上传记），且该 API 在 0.34 也已存在。
+				int n = 0;
+				try { n = mgr.GetCharacterNumForCostGrowth(want.saveKey); }
+				catch { n = mgr.GetCharacterNum(want.saveKey); }
+				growthCount = n;
 				double mul = want.GetCostMultiple();
 				if (mul != -1.0 && n > 0)
 				{
@@ -1276,6 +1358,7 @@ public void Initialize(XWModRuntimeContext context)
 				}
 			}
 			// ★ P2-9：最后才乘"复制时增加阳光消耗"的倍数 ⇒ 倍数作用于**变动后的价格**
+			long beforeUserMul = v;
 			if (_addSunCost && _sunMul > 1)
 			{
 				long boosted = v * _sunMul;
@@ -1284,9 +1367,75 @@ public void Initialize(XWModRuntimeContext context)
 			if (card.itemCost != v)
 			{
 				card.itemCost = v;
+				string diag = "卡价同步：目标=" + want.saveKey + " base=" + baseCost
+					+ " growthN=" + growthCount + " beforeMul=" + beforeUserMul
+					+ " addSunCost=" + _addSunCost + " mul=" + _sunMul + " final=" + v
+					+ " override=" + OverrideMatches(SafeConfig(card), want);
+				if (diag != _lastCostDiag && _costDiagCount < 80)
+				{
+					_costDiagCount++;
+					_lastCostDiag = diag;
+					Log(diag);
+				}
 			}
 		}
 		catch { }
+	}
+
+	/// <summary>
+	/// v1.8.0：校验这张卡当前的 `config._override` 是否仍与目标一致。
+	/// 0.35 的 PacketShow 可能在重绑/刷新时重建或清掉运行时覆盖；不一致时让 DriveSeedBank 重套卡面。
+	/// </summary>
+	private static bool OverrideMatches(TowerDefensePacketConfig cfg, TowerDefensePacketConfig want)
+	{
+		try
+		{
+			if (cfg == null || !GodotObject.IsInstanceValid(cfg))
+			{
+				return false;
+			}
+			TowerDefensePacketOverride ov = cfg._override;
+			if (want == null)
+			{
+				return !GodotObject.IsInstanceValid(ov);
+			}
+			if (!GodotObject.IsInstanceValid(want) || !GodotObject.IsInstanceValid(ov))
+			{
+				return false;
+			}
+			if (ov.type != want._GetType())
+			{
+				return false;
+			}
+			if (ov.cost != want.GetCostBeforeModifiers())
+			{
+				return false;
+			}
+			if (ov.costRise != want.GetCostRise())
+			{
+				return false;
+			}
+			if (Math.Abs(ov.costMultiple - want.GetCostMultiple()) > 1e-9)
+			{
+				return false;
+			}
+			TowerDefenseCharacterConfig wc = want.characterConfig;
+			double pcd = (wc != null) ? wc.packetCooldown : -1.0;
+			double scd = (wc != null) ? wc.startingCooldown : -1.0;
+			if (Math.Abs(ov.packetCooldown - pcd) > 1e-9)
+			{
+				return false;
+			}
+			if (Math.Abs(ov.startingCooldown - scd) > 1e-9)
+			{
+				return false;
+			}
+			return true;
+		}
+		catch
+		{
+			return false;
+		}
 	}
 
 	/// <summary>
@@ -1384,7 +1533,8 @@ public void Initialize(XWModRuntimeContext context)
 	/// <summary>
 	/// 把自定义卡池 `ImitaterClassicColour` 的 `White` 收窄成"只有 `want` 这一张"，
 	/// 这样模仿者 `Explode()` 里的 `array.PickRandom()` 必然抽到它 ⇒ 变身结果确定。
-	/// `want == null` 时**不动**（保持满池，随机取卡玩法那条路继续可用）。
+	/// v1.8.0：`want == null` 时**恢复满池**（原先直接 return 会保留上一局/上一次的收窄结果 ⇒
+	/// 随机取卡玩法给到的模仿者永远只变上一张）。
 	/// </summary>
 	private void PointColourBankAt(TowerDefensePacketConfig want)
 	{
@@ -1392,6 +1542,7 @@ public void Initialize(XWModRuntimeContext context)
 		{
 			if (want == null || !GodotObject.IsInstanceValid(want) || string.IsNullOrEmpty(want.saveKey))
 			{
+				RestoreFullColourPool();
 				return;
 			}
 			TowerDefensePacketBankData bank = TowerDefenseManager.GetPacketBankData(CustomBank);
@@ -1408,7 +1559,53 @@ public void Initialize(XWModRuntimeContext context)
 			one.Add(want.saveKey);
 			bank.category["White"] = one;
 			bank.category["Original"] = new Godot.Collections.Array();
+			_colourNarrowedKey = want.saveKey;
 			Log("变身目标已锁定：" + want.saveKey);
+		}
+		catch { }
+	}
+
+	/// <summary>v1.8.0：把自定义彩卡池恢复成完整彩卡植物列表（随机变身池）。</summary>
+	private static void RestoreFullColourPool()
+	{
+		try
+		{
+			if (_colourPool == null || _colourPool.Count == 0)
+			{
+				return;
+			}
+			TowerDefensePacketBankData bank = TowerDefenseManager.GetPacketBankData(CustomBank);
+			if (bank == null || !GodotObject.IsInstanceValid(bank))
+			{
+				return;
+			}
+			Godot.Collections.Array white = null;
+			Godot.Collections.Array orig = null;
+			try { if (bank.category.ContainsKey("White")) { white = bank.category["White"].AsGodotArray(); } } catch { }
+			try { if (bank.category.ContainsKey("Original")) { orig = bank.category["Original"].AsGodotArray(); } } catch { }
+			bool same = white != null && white.Count == _colourPool.Count;
+			if (same)
+			{
+				for (int i = 0; i < _colourPool.Count; i++)
+				{
+					if (white[i].AsString() != _colourPool[i].AsString())
+					{
+						same = false;
+						break;
+					}
+				}
+			}
+			if (same && (orig == null || orig.Count == 0) && _colourNarrowedKey == null)
+			{
+				return;
+			}
+			bank.category["White"] = _colourPool.Duplicate();
+			bank.category["Original"] = new Godot.Collections.Array();
+			if (_colourNarrowedKey != null)
+			{
+				Log("变身目标解除 ⇒ 彩卡池恢复满池（" + _colourPool.Count + " 张）。");
+			}
+			_colourNarrowedKey = null;
 		}
 		catch { }
 	}
@@ -1986,50 +2183,66 @@ public void Initialize(XWModRuntimeContext context)
 			{
 				return false;
 			}
+			bool rebuiltPool = false;
+			if (_colourPool == null || _colourPool.Count == 0)
+			{
+				TowerDefensePacketBankData src = TowerDefenseManager.GetPacketBankData(SrcBank);
+				if (src == null || !GodotObject.IsInstanceValid(src))
+				{
+					return false;
+				}
+
+				// 收集彩卡分类里的"植物卡"（排除自己，避免随机抽到自己死循环）
+				var plants = new Godot.Collections.Array();
+				int skipped = 0;
+				foreach (Variant v in src.GetCategory(ColourCat))
+				{
+					string key = v.AsString();
+					if (string.IsNullOrEmpty(key) || key == MyKey)
+					{
+						continue;
+					}
+					TowerDefensePacketConfig cfg = TowerDefenseManager.GetPacketConfig(key);
+					if (cfg == null || !GodotObject.IsInstanceValid(cfg))
+					{
+						skipped++;
+						continue;
+					}
+					if (!(cfg.characterConfig is TowerDefensePlantConfig))
+					{
+						skipped++;
+						continue;
+					}
+					plants.Add(key);
+				}
+				if (plants.Count == 0)
+				{
+					Log("钻石分类里没有可用的植物卡，随机变身暂不生效。");
+					return false;
+				}
+				_colourPool = plants;
+				rebuiltPool = true;
+				Log("已收集彩卡池：" + plants.Count + " 张（跳过 " + skipped + "）。");
+			}
 			if (banks.ContainsKey(CustomBank))
 			{
+				if (rebuiltPool)
+				{
+					RestoreFullColourPool();
+				}
 				return true;
 			}
-			TowerDefensePacketBankData src = TowerDefenseManager.GetPacketBankData(SrcBank);
-			if (src == null || !GodotObject.IsInstanceValid(src))
+			if (_colourPool == null || _colourPool.Count == 0)
 			{
-				return false;
-			}
-
-			// 收集彩卡分类里的"植物卡"（排除自己，避免随机抽到自己死循环）
-			var plants = new Godot.Collections.Array();
-			int skipped = 0;
-			foreach (Variant v in src.GetCategory(ColourCat))
-			{
-				string key = v.AsString();
-				if (string.IsNullOrEmpty(key) || key == MyKey)
-				{
-					continue;
-				}
-				TowerDefensePacketConfig cfg = TowerDefenseManager.GetPacketConfig(key);
-				if (cfg == null || !GodotObject.IsInstanceValid(cfg))
-				{
-					skipped++;
-					continue;
-				}
-				if (!(cfg.characterConfig is TowerDefensePlantConfig))
-				{
-					skipped++;
-					continue;
-				}
-				plants.Add(key);
-			}
-			if (plants.Count == 0)
-			{
-				Log("钻石分类里没有可用的植物卡，随机变身暂不生效。");
 				return false;
 			}
 
 			TowerDefensePacketBankData data = new TowerDefensePacketBankData();
-			data.category["White"] = plants;       // Explode() 抽的就是 White
+			data.category["White"] = _colourPool.Duplicate();       // Explode() 抽的就是 White
 			data.category["Original"] = new Godot.Collections.Array();   // 留空：不回落到原版卡
 			banks[CustomBank] = data;
-			Log("已注册卡池 " + CustomBank + "：彩卡植物 " + plants.Count + " 张（跳过 " + skipped + "）。");
+			_colourNarrowedKey = null;
+			Log("已注册卡池 " + CustomBank + "：彩卡植物 " + _colourPool.Count + " 张。");
 			return true;
 		}
 		catch (Exception ex)
@@ -2336,7 +2549,139 @@ public void Initialize(XWModRuntimeContext context)
 		}
 	}
 
-	private void Log(string msg)
+	/// <summary>
+	/// v1.8.0：0.35 的 TowerDefensePacketConfig 把若干导出数组改成
+	/// `UseEditorDefaults ? new Array() : null`（运行时默认 null），并在运行期新建/复制配置。
+	/// 本 Mod 的自定义 Packet 资源是老格式 .tres（未写这些字段）；这里统一把 null 补成空数组，
+	/// 避免 0.35 卡面 Init / 行为注册 / 复制路径碰到 null（0.34 字段初始化恒非 null）。
+	/// </summary>
+	private static void EnsurePacketArrays(TowerDefensePacketConfig cfg)
+	{
+		if (cfg == null || !GodotObject.IsInstanceValid(cfg))
+		{
+			return;
+		}
+		try { if (cfg.unlockCheckList == null) cfg.unlockCheckList = new Godot.Collections.Array<UnlockConditionBaseConfig>(); } catch { }
+		try { if (cfg.pressedActions == null) cfg.pressedActions = new Godot.Collections.Array<CardActionBehaviorDefinition>(); } catch { }
+		try { if (cfg.useSucceededActions == null) cfg.useSucceededActions = new Godot.Collections.Array<CardActionBehaviorDefinition>(); } catch { }
+		try { if (cfg.behaviorIds == null) cfg.behaviorIds = new Godot.Collections.Array<StringName>(); } catch { }
+		try { if (cfg.behaviors == null) cfg.behaviors = new Godot.Collections.Array<CardBehaviorDefinition>(); } catch { }
+		try { if (cfg.initArmor == null) cfg.initArmor = new Godot.Collections.Array<string>(); } catch { }
+		try { if (cfg.changeCostList == null) cfg.changeCostList = new System.Collections.Generic.List<TowerDefensePacketChangeCost>(); } catch { }
+	}
+
+	/// <summary>v1.8.0：解析本 Mod 自己的植物配置（ImitaterClassic，不是内置模仿者）。</summary>
+	private static TowerDefensePlantConfig ResolveOwnPlantConfig(TowerDefensePlantConfig current)
+	{
+		if (current != null && GodotObject.IsInstanceValid(current) && current.name == MyKey)
+		{
+			return current;
+		}
+		try
+		{
+			TowerDefensePacketConfig pkt = TowerDefenseManager.GetPacketConfigReadOnly(MyKey);
+			if (pkt != null && GodotObject.IsInstanceValid(pkt)
+				&& pkt.characterConfig is TowerDefensePlantConfig pc
+				&& pc.name == MyKey && GodotObject.IsInstanceValid(pc))
+			{
+				return pc;
+			}
+		}
+		catch { }
+		try
+		{
+			TowerDefensePacketConfig pkt = TowerDefenseManager.GetPacketConfig(MyKey);
+			if (pkt != null && GodotObject.IsInstanceValid(pkt)
+				&& pkt.characterConfig is TowerDefensePlantConfig pc2
+				&& pc2.name == MyKey && GodotObject.IsInstanceValid(pc2))
+			{
+				return pc2;
+			}
+		}
+		catch { }
+		return current;
+	}
+
+	private static AdobeAnimateSprite FindFirstAdobeSprite(Node node)
+	{
+		if (node == null || !GodotObject.IsInstanceValid(node))
+		{
+			return null;
+		}
+		for (int i = 0; i < node.GetChildCount(); i++)
+		{
+			Node ch = node.GetChild(i);
+			if (ch is AdobeAnimateSprite spr && GodotObject.IsInstanceValid(spr))
+			{
+				return spr;
+			}
+			AdobeAnimateSprite deep = FindFirstAdobeSprite(ch);
+			if (deep != null)
+			{
+				return deep;
+			}
+		}
+		return null;
+	}
+
+	/// <summary>
+	/// v1.8.0：0.35（Godot 4.8）下，宿主 `XWModCharacterCompanionRuntime.CopyStoredProperties`
+	/// 从 authoredRoot（TowerDefensePlantImitater）往 Mod 伴随类 ImitaterClassic 拷贝存储属性时，
+	/// 目标类没有源码生成器导出的属性列表 ⇒ 只拷到部分属性；`config`、`sprite`、
+	/// `MainStateMachineDefinition`、`ComponentSet`、`HitBoxDefinition`、`itemLayer` 等落在基类
+	/// `TowerDefenseCharacter` 上的导出属性不会随壳搬过来（0.35 实测 config=null → _Ready 直接
+	/// DisableInvalidRuntimeCharacter，随后 cell.GetCharacterWhoHasGridType 读 character.config 抛 NRE）。
+	/// 现在主修法是把包内角色场景的 CompanionOnly 元数据去掉，让宿主直接实例化原版
+	/// `TowerDefensePlantImitater.tscn`（宿主程序集类型，Godot 原生反序列化所有属性）；
+	/// 此方法仅作为“万一仍走伴随脚本”的运行时兜底：在 _EnterTree/_Ready 之前把关键字段补齐。
+	/// </summary>
+	internal static void EnsureCompanionState(ImitaterClassic c)
+	{
+		if (c == null || !GodotObject.IsInstanceValid(c))
+		{
+			return;
+		}
+		try
+		{
+			TowerDefensePlantConfig own = ResolveOwnPlantConfig(c.config as TowerDefensePlantConfig);
+			if (c.config == null && own != null)
+			{
+				c.config = own;
+			}
+			c.packetBank = CustomBank;
+			if (c.MainStateMachineDefinition == null)
+			{
+				c.MainStateMachineDefinition = GD.Load<StateMachineDefinition>(
+					"res://Prefab/TowerDefense/Character/StateMachine/TowerDefensePlantStateMachine.tres");
+			}
+			if (c.ComponentSet == null)
+			{
+				c.ComponentSet = GD.Load<CharacterComponentSet>(
+					"res://Asset/Anime/Character/Plant/Chapter0/Imitater/Scene/TowerDefensePlantImitaterComponentSet.tres");
+			}
+			if (c.HitBoxDefinition == null)
+			{
+				c.HitBoxDefinition = GD.Load<CharacterHitBoxDefinition>(
+					"res://Resource/TowerDefense/Collision/CharacterHitBoxes/Rect_44x70_At_0_0.tres");
+			}
+			if (c.sprite == null)
+			{
+				AdobeAnimateSprite sp = c.GetNodeOrNull<AdobeAnimateSprite>("SpriteGroup/TransformPoint/Imitater");
+				if (sp == null)
+				{
+					sp = FindFirstAdobeSprite(c);
+				}
+				if (sp != null)
+				{
+					c.sprite = sp;
+				}
+			}
+			c.itemLayer = TowerDefenseEnum.LAYER_GROUNDITEM.PLANT_FRONT;
+		}
+		catch { }
+	}
+
+	private static void Log(string msg)
 	{
 		if (!EnableLog)
 		{
@@ -2363,6 +2708,22 @@ public void Initialize(XWModRuntimeContext context)
 // ⚠️ **没有这个类** ⇒ `CreateCharacter("ImitaterClassic")` 失败并**静默回退内置模仿者**。
 // ⚠️ 这里**不要** override `_Ready` 等 —— 属性与子节点由引擎拷贝；
 //    基类的 `_Ready()` 会从 ComponentSet 取 `ExplodeComponent` 并绑定，行为保持不变。
+//
+// ★ 0.35（v1.8.0）实测修订：Godot 4.8 下上面的“引擎拷贝属性”会漏掉基类 TowerDefenseCharacter
+//   声明的 config/sprite/MainStateMachineDefinition/ComponentSet/HitBoxDefinition/itemLayer。
+//   因此本版把场景元数据 CompanionOnly 去掉，宿主直接实例化原版 TowerDefensePlantImitater
+//   （不再走本伴随类）；本类保留并加 _EnterTree/_Ready 前置兜底，以防旧包/强制伴随路径仍启用。
 public partial class ImitaterClassic : TowerDefensePlantImitater
 {
+	public override void _EnterTree()
+	{
+		try { ImitaterClassicEntry.EnsureCompanionState(this); } catch { }
+		base._EnterTree();
+	}
+
+	public override void _Ready()
+	{
+		try { ImitaterClassicEntry.EnsureCompanionState(this); } catch { }
+		base._Ready();
+	}
 }

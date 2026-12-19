@@ -2,13 +2,23 @@
 
 > 新增一张**彩卡**植物「经典模仿者」，行为改成 **PvZ 1 代原版模仿者** ——
 > 点它 → 变成你**上一次选择的那张植物**，按那张卡的花费与冷却种下。
+>
+> **v1.8.0（2026-12-20，适配 0.35 / Godot 4.8 / .NET 10）**：0.35 宿主对
+> `CompanionOnly` 伴随角色的属性拷贝会漏掉 `TowerDefenseCharacter` 基类上的
+> `config/sprite/MainStateMachineDefinition/ComponentSet/HitBoxDefinition/itemLayer` ⇒
+> 种下后角色 `config=null`（`_Ready` 判定无效，随后 `RegisterPlacementCell` 的
+> `GetCharacterWhoHasGridType` 空引用、手套预览读 `config.name` 崩溃）。本版去掉角色场景的
+> 伴随脚本元数据，让宿主直接实例化原版 `TowerDefensePlantImitater.tscn`（原生反序列化全部属性），
+> 并保留运行时兜底初始化；同时补齐 0.35 `TowerDefensePacketConfig` 的运行时 null 数组、
+> 对齐新的费用成长统计 `GetCharacterNumForCostGrowth`、逐帧校验/自愈卡面 `_override`，
+> 彩卡池失败重试且未锁定目标时恢复完整彩卡池。代码仍以 0.35 宿主为准，请按 net10.0 重新构建。
 
 | 项目 | 内容 |
 | --- | --- |
 | Mod ID | `imitaterclassic` |
 | 程序集 | `JTYImitaterClassic` → 包内 `Runtime/ModAssembly.dll` |
 | 入口类 | `ImitaterClassicEntry` |
-| 当前版本 | 1.5.0 |
+| 当前版本 | 1.8.0 |
 | 分类 | 植物 |
 | 归档 | 彩卡 |
 
@@ -133,6 +143,7 @@ private static readonly bool EnableLog = false;   // 置 true 重新构建即可
 
 | 版本 | 变更 |
 | --- | --- |
+| **1.8.0** | 适配 0.35：去掉 CompanionOnly 元数据改由宿主直接实例化原版模仿者角色（修角色 `config=null` / 种植 NRE / 手套预览 NRE）；补齐 PacketConfig 运行时空数组、对齐 `GetCharacterNumForCostGrowth`、卡面 `_override` 逐帧自愈、彩卡池持续重试并在无锁定目标时恢复满池、卡价诊断日志。 |
 | **1.7.1** | 修复「开多倍消耗后价格跟不上变动」：旧算法把倍数乘在**基准价**上、涨价在乘法之后才加 ⇒ 涨价那一段拿不到倍数（实测目标 400 + 每株涨价 100、×2 时显示 400×2+100×n = 900，应为 (400+100×n)×2 = 1200）。现在改成**先算出被模仿植物当前的真实价格（含它自己的涨价/变价），最后再乘倍数**，与游戏自己的算价式子逐字一致；显示与扣费都是这个值。 |
 | 1.5.0 | 当前版本 |
 | 1.2.0 | ★ 核心数据源纠正为 `packetList`（此前用 `select`，导致取消重选后模仿对象错误） |
